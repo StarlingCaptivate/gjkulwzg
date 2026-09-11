@@ -1,7 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { IDBFactory, IDBObjectStore } from "fake-indexeddb";
-import { CHAT_LIMITS, type ChatMessage } from "./chat";
+import {
+  CHAT_LIMITS,
+  CHAT_MEDIA,
+  getImageDescription,
+  type ChatMessage,
+} from "./chat";
 import { MAX_IMAGE_BYTES, serializeHistory, STORAGE_KEY } from "./history";
 import {
   CONVERSATION_DATABASE,
@@ -90,6 +95,77 @@ test("refresh restores the complete conversation including generated PNG without
     canSave: true,
   });
   assert.equal(dependencies.localStorage.writes, 0);
+});
+
+test("image-only replies survive IndexedDB refresh with their lightbox source and next-request description", async () => {
+  for (const image of [conversation[2].image!, ...Object.values(CHAT_MEDIA)]) {
+    const dependencies = environment();
+    const messages = [
+      ...conversation.slice(0, 2),
+      { ...conversation[2], content: "", image },
+    ];
+    assert.equal(
+      (await createConversationStore(dependencies).save(messages)).warning,
+      false,
+    );
+    const restored = (await createConversationStore(dependencies).load())
+      .messages!;
+    assert.deepEqual(restored, messages);
+    assert.equal(restored[2].image?.src, image.src);
+    assert.equal(getImageDescription(restored[2]), image.alt);
+  }
+});
+
+test("image-only PNG fallback survives refresh and recovery without losing the conversation", async (t) => {
+  for (const unavailable of [true, false]) {
+    const localStorage = new MemoryStorage();
+    const dependencies = {
+      indexedDB: unavailable ? null : new IDBFactory(),
+      localStorage,
+    };
+    const messages = [
+      ...conversation.slice(0, 2),
+      { ...conversation[2], content: "" },
+    ];
+    if (dependencies.indexedDB)
+      await createConversationStore(dependencies).save([hello]);
+    const store = createConversationStore(dependencies);
+    await store.load();
+    const put = t.mock.method(IDBObjectStore.prototype, "put", () => {
+      throw new DOMException("Full", "QuotaExceededError");
+    });
+    assert.equal((await store.save(messages)).warning, true);
+    put.mock.restore();
+    const restored = (await createConversationStore(dependencies).load())
+      .messages!;
+    assert.deepEqual(restored, [
+      ...messages.slice(0, 2),
+      {
+        id: "reply",
+        role: "assistant",
+        content: "",
+        timestamp: 3000,
+        imageDescription: "Храм",
+      },
+    ]);
+    assert.equal(getImageDescription(restored[2]), "Храм");
+    if (unavailable)
+      assert.ok(
+        !localStorage.getItem(FALLBACK_STORAGE_KEY)!.includes("data:image"),
+      );
+    const recovered = {
+      indexedDB: dependencies.indexedDB ?? new IDBFactory(),
+      localStorage,
+    };
+    assert.deepEqual(
+      (await createConversationStore(recovered).load()).messages,
+      restored,
+    );
+    assert.deepEqual(
+      (await createConversationStore(recovered).load()).messages,
+      restored,
+    );
+  }
 });
 
 test("legacy history migrates only after IndexedDB commits and survives refresh", async () => {
@@ -211,11 +287,9 @@ test("unavailable IndexedDB uses text fallback, never generated image localStora
   const restored = await createConversationStore(dependencies).load();
   assert.deepEqual(
     restored.messages,
-    conversation.map(({ id, role, content, timestamp }) => ({
-      id,
-      role,
-      content,
-      timestamp,
+    conversation.map(({ image, ...message }) => ({
+      ...message,
+      ...(image ? { imageDescription: image.alt } : {}),
     })),
   );
   assert.equal(restored.warning, true);
@@ -244,11 +318,9 @@ test("quota failure falls back to newer text rather than restoring an older Inde
   const restored = await createConversationStore(dependencies).load();
   assert.deepEqual(
     restored.messages,
-    conversation.map(({ id, role, content, timestamp }) => ({
-      id,
-      role,
-      content,
-      timestamp,
+    conversation.map(({ image, ...message }) => ({
+      ...message,
+      ...(image ? { imageDescription: image.alt } : {}),
     })),
   );
   assert.deepEqual(

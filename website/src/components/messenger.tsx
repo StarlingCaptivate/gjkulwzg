@@ -27,6 +27,8 @@ import {
   CHAT_MEDIA,
   CHAT_LIMITS,
   GREETING,
+  getImageDescription,
+  validateChatImage,
   type ChatMessage,
   type ChatStyle,
 } from "@/lib/chat";
@@ -328,19 +330,14 @@ export function Messenger() {
 
   async function send(content = draft, requestImage = false) {
     const text = content.trim();
-    if (
-      !text ||
-      busyLock.current ||
-      !canSend ||
-      text.length > 6000 ||
-      (requestImage && !imageGeneration)
-    )
-      return;
+    if (!text || busyLock.current || !canSend || text.length > 6000) return;
     if (
       messages.length + 1 > CHAT_LIMITS.messages ||
       messages.reduce(
         (total, message) =>
-          total + message.content.length + (message.image?.alt.length || 0),
+          total +
+          message.content.length +
+          (getImageDescription(message)?.length || 0),
         text.length,
       ) > CHAT_LIMITS.totalCharacters
     ) {
@@ -368,11 +365,11 @@ export function Messenger() {
         headers: { "Content-Type": "application/json" },
         signal: controller.signal,
         body: JSON.stringify({
-          messages: next.map(({ role, content, image }) => ({
-            role,
-            content,
-            ...(role === "assistant" && image?.alt.trim()
-              ? { imageDescription: image.alt.slice(0, 800) }
+          messages: next.map((message) => ({
+            role: message.role,
+            content: message.content,
+            ...(getImageDescription(message)
+              ? { imageDescription: getImageDescription(message) }
               : {}),
           })),
           invitation: selectedInvitation,
@@ -388,27 +385,11 @@ export function Messenger() {
             ? data.error
             : "Не удалось получить ответ. Попробуй ещё раз.",
         );
-      if (typeof data.text !== "string" || !data.text.trim())
+      const safeImage = validateChatImage(data.image, true);
+      if (typeof data.text !== "string" || (!data.text.trim() && !safeImage))
         throw new Error("Получен пустой ответ. Попробуй ещё раз.");
       if (controller.signal.aborted) return;
       updateMode(data.mode === "live" ? "live" : "demo");
-      const safeImage =
-        data.image &&
-        typeof data.image.src === "string" &&
-        (data.image.src.startsWith("data:image/png;base64,") ||
-          [
-            "/images/geto.webp",
-            "/images/shrine.svg",
-            "/images/spirit.svg",
-          ].includes(data.image.src))
-          ? {
-              src: data.image.src,
-              alt:
-                typeof data.image.alt === "string"
-                  ? data.image.alt
-                  : "Изображение от Гето",
-            }
-          : undefined;
       setMessages([...next, makeMessage("assistant", data.text, safeImage)]);
     } catch (failure) {
       if (controller.signal.aborted && controller.signal.reason !== "timeout")
@@ -456,7 +437,7 @@ export function Messenger() {
     const content = messages
       .map(
         (message) =>
-          `${new Date(message.timestamp).toLocaleString("ru-RU")} · ${message.role === "user" ? "Ты" : "Сугуру Гето"}\n${message.content}${message.image ? `\n[Изображение: ${message.image.alt}]` : ""}`,
+          `${new Date(message.timestamp).toLocaleString("ru-RU")} · ${message.role === "user" ? "Ты" : "Сугуру Гето"}\n${message.content}${message.image || message.imageDescription ? `\n[Изображение: ${message.image?.alt || message.imageDescription || "Изображение от Гето"}]` : ""}`,
       )
       .join("\n\n");
     const url = URL.createObjectURL(
@@ -549,7 +530,12 @@ export function Messenger() {
                 Сугуру Гето <span>傑</span>
               </span>
               <span className="contact-preview">
-                {busy ? "печатает…" : messages.at(-1)?.content || greeting}
+                {busy
+                  ? "печатает…"
+                  : messages.at(-1)?.content.trim() ||
+                    (messages.at(-1)?.image || messages.at(-1)?.imageDescription
+                      ? "Фото"
+                      : greeting)}
               </span>
             </span>
           </button>
@@ -756,7 +742,10 @@ export function Messenger() {
                     {message.image && (
                       <button
                         className="message-image"
-                        onClick={() => setViewedImage(message.image!)}
+                        onClick={(event) => {
+                          imageReturnFocus.current = event.currentTarget;
+                          setViewedImage(message.image!);
+                        }}
                         aria-label="Открыть изображение"
                       >
                         <Image
@@ -779,7 +768,12 @@ export function Messenger() {
                         />
                       </button>
                     )}
-                    <p>{highlight(message.content, query)}</p>
+                    {!message.image && message.imageDescription && (
+                      <p>Фото не сохранилось: {message.imageDescription}</p>
+                    )}
+                    {message.content.trim() && (
+                      <p>{highlight(message.content, query)}</p>
+                    )}
                     <div className="message-meta">
                       <time
                         dateTime={new Date(message.timestamp).toISOString()}
@@ -914,12 +908,12 @@ export function Messenger() {
               </button>
               {menu === "media" && (
                 <div className="chat-popover media-popover">
-                  <small>НОВЫЙ ПОРТРЕТ</small>
+                  <small>ПОПРОСИТЬ ПОРТРЕТ</small>
                   {portraitPrompts.map(({ label, prompt }) => (
                     <button
                       key={label}
                       type="button"
-                      disabled={!canSend || !imageGeneration}
+                      disabled={!canSend}
                       aria-describedby={
                         !imageGeneration ? "portraits-unavailable" : undefined
                       }
@@ -934,8 +928,9 @@ export function Messenger() {
                         id="portraits-unavailable"
                         className="media-unavailable"
                       >
-                        Новые портреты сейчас недоступны. Можно открыть
-                        изображения из галереи ниже.
+                        Новые портреты сейчас недоступны. На запрос придёт
+                        готовый портрет из галереи, не фото после тренировки или
+                        в выбранном образе.
                       </p>
                       <button type="button" onClick={openAbout}>
                         <Info size={15} /> О чате
@@ -1078,7 +1073,7 @@ export function Messenger() {
           {mode === "demo"
             ? "Сейчас включён демонстрационный режим: ответы заранее написаны и выбираются по сценарию. ИИ не подключён; текст отправляется серверу проекта, но не передаётся OpenAI."
             : mode === "live"
-              ? "Сейчас включён ИИ-диалог: ответы создаёт модель OpenAI. При отправке текст текущей переписки передаётся нашему серверу и OpenAI для ответа; запросы новых изображений также обрабатывает OpenAI."
+              ? "Сейчас включён ИИ-диалог. Переписка отправляется нашему серверу; для текстовых ответов её текст и описания изображений передаются модели OpenAI. Создание новых изображений также обрабатывает OpenAI. Готовые изображения из галереи можно получить без обращения к модели."
               : mode === "offline"
                 ? "Не удалось проверить доступность чата. Отправка отключена. Обнови страницу, чтобы проверить соединение снова."
                 : "Проверяем доступность чата. До завершения проверки отправка отключена."}
@@ -1090,8 +1085,13 @@ export function Messenger() {
         </p>
         <p>
           {imageGeneration
-            ? "Новые портреты создаются по запросу и могут отличаться от канона. Переписка и иллюстрации сохраняются в этом браузере, если доступно хранилище. Важные изображения можно скачать отдельно."
-            : "Создание новых портретов сейчас недоступно. Галерея содержит готовые изображения, а не новые фото по твоему запросу."}
+            ? "Новые портреты создаются по запросу и могут отличаться от канона. Если генерация завершится ошибкой или достигнет лимита, вместо нового изображения придёт готовый портрет из галереи, без обещания выбранного образа."
+            : "Создание новых портретов сейчас недоступно. На запрос изображения придёт готовый портрет из галереи, а не новое фото после тренировки или в выбранном образе."}
+        </p>
+        <p>
+          Переписка и иллюстрации сохраняются в этом браузере, если доступно
+          хранилище. Если сохранить изображение не удалось, может остаться
+          только его описание. Важные изображения можно скачать отдельно.
         </p>
         <p>
           Описание режима и обработки данных всегда доступно здесь, по кнопке «О

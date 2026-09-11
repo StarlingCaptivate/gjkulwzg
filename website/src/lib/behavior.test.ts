@@ -180,7 +180,7 @@ test("attachment descriptions reach the model without binary image payloads", as
   );
 });
 
-test("semantic image decisions support requests outside a keyword list and remain rate limited", async () => {
+test("semantic image decisions support requests outside a keyword list with a quota-safe gallery fallback", async () => {
   let generations = 0;
   const api = createChatHandlers({
     env: { OPENAI_API_KEY: "test-only", ENABLE_IMAGE_GENERATION: "true" },
@@ -199,7 +199,7 @@ test("semantic image decisions support requests outside a keyword list and remai
           request({ messages: [user("Хочу взглянуть на тебя, устроишь?")] }),
         )
       ).status,
-      502,
+      200,
     );
   assert.equal(
     (
@@ -207,7 +207,7 @@ test("semantic image decisions support requests outside a keyword list and remai
         request({ messages: [user("Хочу взглянуть на тебя, устроишь?")] }),
       )
     ).status,
-    429,
+    200,
   );
   assert.equal(generations, 3);
 });
@@ -272,13 +272,21 @@ test("model image refusal does not spend the separate generation quota", async (
   });
   for (let i = 0; i < 4; i++)
     assert.equal(
-      (await api.POST(request({ messages: [user("Скинь фотку")] }))).status,
+      (
+        await api.POST(
+          request({ messages: [user("Хочу взглянуть на тебя, устроишь?")] }),
+        )
+      ).status,
       200,
     );
   refused = false;
   assert.equal(
-    (await api.POST(request({ messages: [user("Скинь фотку")] }))).status,
-    502,
+    (
+      await api.POST(
+        request({ messages: [user("Хочу взглянуть на тебя, устроишь?")] }),
+      )
+    ).status,
+    200,
   );
   assert.equal(generations, 1);
 });

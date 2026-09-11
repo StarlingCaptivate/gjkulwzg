@@ -110,10 +110,20 @@ function isFollowup(text: string): boolean {
 function directImageRequest(text: string): boolean {
   if (imageDeclined(text) || conversation.test(text)) return false;
   if (
+    /^[«"“].*[»"”][.!?]*$/u.test(text) ||
+    /(?:фраз[аыу]|цитат[аыу]|написал[аи]?|сказал[аи]?)\s*[:«"“]/iu.test(text)
+  )
+    return false;
+  if (
     words(
       "накач(?:ать|аться)|качать|качаться|делать|купить|надеть|пойти|носить|стать",
     ).test(text) &&
     !photoWords.test(text)
+  )
+    return false;
+  if (
+    !photoWords.test(text) &&
+    words("чай|чаю|кофе|суп|ед[ау]|пицц[ау]|ванн[ау]|погод[ау]").test(text)
   )
     return false;
   const portraitSubject =
@@ -134,7 +144,7 @@ function directImageRequest(text: string): boolean {
     .replace(words("пожалуйста|плиз|пж|please"), "")
     .trim();
   if (
-    /^(?:еще\s+)?(?:(?:жарк[а-я]*|горяч[а-я]*|нов[а-я]*|друг[а-я]*|красив[а-я]*)\s+)?(?:фото(?:чку|чка|чек)?|фотку|фотки|фоточку|фоточек|пикчу|селфи|портрет|картинку|снимок|photo|selfie|picture|portrait)(?:\s+(?:в|с|без|после)\s+.+)?$/iu.test(
+    /^(?:еще\s+)?(?:(?:сво[яюеийё]*|тво[яюеийё]*|жарк[а-я]*|горяч[а-я]*|нов[а-я]*|друг[а-я]*|красив[а-я]*)\s+)?(?:фото(?:чку|чка|чек)?|фотку|фотки|фоточку|фоточек|пикчу|селфи|портрет|картинку|снимок|photo|selfie|picture|portrait)(?:\s+(?:в|с|без|после)\s+.+)?$/iu.test(
       short,
     )
   )
