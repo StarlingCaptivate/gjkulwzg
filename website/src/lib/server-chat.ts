@@ -18,7 +18,6 @@ import {
   imageIntent,
   chooseMedia,
   portraitDirection,
-  customPortraitRequested,
   imageDeclined,
   portraitAlt,
 } from "./geto-media";
@@ -119,12 +118,17 @@ export function validateChatInput(value: unknown): ChatInput {
     }
     if (
       typeof message.content !== "string" ||
-      !message.content.trim() ||
+      (!message.content.trim() &&
+        !(
+          message.role === "assistant" &&
+          typeof message.imageDescription === "string" &&
+          message.imageDescription.trim()
+        )) ||
       message.content.length > LIMITS.messageCharacters
     ) {
       throw new ChatError(
         400,
-        "Каждое сообщение должно содержать от 1 до 6000 символов и не быть пустым.",
+        "Каждое сообщение должно содержать до 6000 символов. Пустой текст допустим только у ответа с описанием изображения.",
       );
     }
     if (previousRole === message.role) {
@@ -240,27 +244,22 @@ export class RateLimiter {
   }
 }
 
+function imageCaption(input: ChatInput): string {
+  const sent = input.messages.filter(
+    (turn) => turn.role === "assistant" && turn.imageDescription,
+  ).length;
+  return ["Ну вот.", "", "Держи."][sent % 3];
+}
+
 export function demoReply(input: ChatInput): ChatResult {
   if (boundaryReply(input) || identityQuestion(input.messages.at(-1)!.content))
     return { text: scriptedText(input), mode: "demo" };
-  if (imageIntent(input)) {
-    if (customPortraitRequested(input))
-      return {
-        text: "Такого кадра в моём архиве пока нет. Могу показать обычный портрет.",
-        mode: "demo",
-      };
+  if (imageIntent(input))
     return {
-      text:
-        chooseMedia(input) === "portrait"
-          ? ["Ладно, держи.", "У тебя хороший вкус.", "Так лучше?"][
-              input.messages.filter((turn) => turn.role === "assistant")
-                .length % 3
-            ]
-          : "Держи. Здесь тихо.",
+      text: imageCaption(input),
       image: CHAT_MEDIA[chooseMedia(input)],
       mode: "demo",
     };
-  }
   return { text: scriptedText(input), mode: "demo" };
 }
 
@@ -268,7 +267,7 @@ function config(env: Environment) {
   const key = env.OPENAI_API_KEY?.trim();
   return {
     key,
-    model: env.OPENAI_MODEL?.trim() || "gpt-4.1-mini",
+    model: env.OPENAI_MODEL?.trim() || "gpt-4.1",
     images: Boolean(key && env.ENABLE_IMAGE_GENERATION === "true"),
   };
 }
@@ -452,6 +451,74 @@ function validPng(buffer: Buffer): boolean {
   return false;
 }
 
+async function imageReply(
+  input: ChatInput,
+  theme: keyof typeof CHAT_MEDIA,
+  settings: ReturnType<typeof config>,
+  fetcher: Fetch,
+  signal: AbortSignal,
+  beforeImage: () => void,
+  text = imageCaption(input),
+): Promise<ChatResult> {
+  const fallback: ChatResult = {
+    text: imageCaption(input),
+    image: CHAT_MEDIA[theme],
+    mode: "live",
+  };
+  if (!settings.images || !settings.key) return fallback;
+  const portraitInput = { ...input, requestImage: true };
+  try {
+    beforeImage();
+    const generated = await providerJson(
+      "images/generations",
+      {
+        model: "gpt-image-1",
+        prompt: `High-quality atmospheric anime portrait of adult Suguru Geto, age 27, long black hair half tied in a bun. ${portraitDirection(portraitInput)} ${theme === "shrine" ? "Override the background with a quiet Japanese shrine at dusk." : theme === "spirit" ? "Abstract violet cursed spirit energy swirling behind him." : ""} Nonsexual, adult only, no genital nudity, no erotic framing, no gore, no hateful imagery, no text or watermark. Unofficial fan art.`,
+        n: 1,
+        size: "1024x1024",
+        quality: "high",
+        output_format: "png",
+      },
+      settings.key,
+      fetcher,
+      signal,
+    );
+    const first =
+      record(generated) &&
+      Array.isArray(generated.data) &&
+      generated.data.length === 1
+        ? generated.data[0]
+        : undefined;
+    const base64 = record(first) ? first.b64_json : undefined;
+    if (
+      typeof base64 !== "string" ||
+      base64.length > LIMITS.imageBase64Characters ||
+      base64.length < 32 ||
+      base64.length % 4 !== 0 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)
+    )
+      throw new ChatError(502, "Сервис вернул некорректное изображение.");
+    if (!validPng(Buffer.from(base64, "base64")))
+      throw new ChatError(
+        502,
+        "Сервис вернул изображение неподдерживаемого формата.",
+      );
+    return {
+      text,
+      image: {
+        src: `data:image/png;base64,${base64}`,
+        alt: `${portraitAlt(portraitInput)}${theme === "shrine" ? " На фоне храма." : theme === "spirit" ? " С проклятой энергией." : ""}`,
+      },
+      mode: "live",
+    };
+  } catch (error) {
+    // A gallery attachment remains deliverable when generation or its quota fails.
+    // Never retain a caption describing a generated image that was not delivered.
+    if (signal.aborted || !(error instanceof ChatError)) throw error;
+    return fallback;
+  }
+}
+
 export async function liveReply(
   input: ChatInput,
   settings: ReturnType<typeof config>,
@@ -464,11 +531,15 @@ export async function liveReply(
   if (boundary) return { text: boundary, mode: "live" };
   const wantsImage =
     imageIntent(input) && !identityQuestion(input.messages.at(-1)!.content);
-  if (wantsImage && !settings.images && customPortraitRequested(input))
-    return {
-      text: "Такого кадра в моём архиве пока нет. Могу показать обычный портрет.",
-      mode: "live",
-    };
+  if (wantsImage)
+    return imageReply(
+      input,
+      chooseMedia(input),
+      settings,
+      fetcher,
+      signal,
+      beforeImage,
+    );
   const data = await providerJson(
     "chat/completions",
     {
@@ -476,7 +547,7 @@ export async function liveReply(
       messages: [
         {
           role: "system",
-          content: `${SYSTEM_PROMPT}\nСтиль: ${STYLE_DIRECTIONS[requestedStyle(input)]}\nНачальная тема: ${input.invitation || "свободный разговор"}. Подсказка приложения о запросе изображения: ${wantsImage ? "похож на запрос" : "явного запроса не найдено"}; проверь смысл сам по истории. ${settings.images ? "Генерация новых портретов доступна." : "Доступна только готовая галерея: обычный портрет, храм, дух. Новые варианты недоступны, не обещай их создание."}`,
+          content: `${SYSTEM_PROMPT}\nСтиль: ${STYLE_DIRECTIONS[requestedStyle(input)]}\nНачальная тема: ${input.invitation || "свободный разговор"}. Подсказка приложения о запросе изображения: ${wantsImage ? "похож на запрос" : "явного запроса не найдено"}; проверь смысл сам по истории. ${settings.images ? "Генерация новых портретов доступна." : "Доступна готовая галерея. На просьбу о новом варианте всё равно выбери portrait: приложение отправит готовый портрет. Не описывай его как новый спортивный кадр."}`,
         },
         ...input.messages.map(({ role, content, imageDescription }) => ({
           role,
@@ -533,7 +604,7 @@ export async function liveReply(
   if (
     !record(parsed) ||
     typeof parsed.text !== "string" ||
-    !parsed.text.trim() ||
+    (!parsed.text.trim() && parsed.image === null) ||
     parsed.text.length > LIMITS.messageCharacters ||
     !(
       parsed.image === null ||
@@ -544,71 +615,21 @@ export async function liveReply(
   ) {
     throw new ChatError(502, "Сервис вернул некорректный формат ответа.");
   }
-  let image: ChatImage | undefined;
-  const text = parsed.text.trim();
   const attachImage =
     parsed.image !== null &&
     !imageDeclined(input.messages.at(-1)!.content) &&
     !identityQuestion(input.messages.at(-1)!.content);
-  const portraitInput = { ...input, requestImage: true };
-  if (attachImage && settings.images) {
-    beforeImage();
-    const theme = parsed.image;
-    const generated = await providerJson(
-      "images/generations",
-      {
-        model: "gpt-image-1",
-        prompt: `High-quality atmospheric anime portrait of adult Suguru Geto, age 27, long black hair half tied in a bun. ${portraitDirection(portraitInput)} ${theme === "shrine" ? "Override the background with a quiet Japanese shrine at dusk." : theme === "spirit" ? "Abstract violet cursed spirit energy swirling behind him." : ""} Nonsexual, adult only, no genital nudity, no erotic framing, no gore, no hateful imagery, no text or watermark. Unofficial fan art.`,
-        n: 1,
-        size: "1024x1024",
-        quality: "high",
-        output_format: "png",
-      },
-      settings.key,
+  if (attachImage)
+    return imageReply(
+      input,
+      parsed.image as keyof typeof CHAT_MEDIA,
+      settings,
       fetcher,
       signal,
+      beforeImage,
+      parsed.text.trim(),
     );
-    const first =
-      record(generated) &&
-      Array.isArray(generated.data) &&
-      generated.data.length === 1
-        ? generated.data[0]
-        : undefined;
-    const base64 = record(first) ? first.b64_json : undefined;
-    if (
-      typeof base64 !== "string" ||
-      base64.length > LIMITS.imageBase64Characters ||
-      base64.length < 32 ||
-      base64.length % 4 !== 0 ||
-      !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)
-    ) {
-      throw new ChatError(502, "Сервис вернул некорректное изображение.");
-    }
-    const decoded = Buffer.from(base64, "base64");
-    if (!validPng(decoded)) {
-      throw new ChatError(
-        502,
-        "Сервис вернул изображение неподдерживаемого формата.",
-      );
-    }
-    image = {
-      src: `data:image/png;base64,${base64}`,
-      alt: `${portraitAlt(portraitInput)}${theme === "shrine" ? " На фоне храма." : theme === "spirit" ? " С проклятой энергией." : ""}`,
-    };
-  } else if (attachImage) {
-    if (customPortraitRequested(input))
-      return {
-        text: "Такого кадра пока нет. Могу скинуть обычный портрет.",
-        mode: "live",
-      };
-    image = CHAT_MEDIA[parsed.image as keyof typeof CHAT_MEDIA];
-  }
-  if (text.length > LIMITS.messageCharacters)
-    throw new ChatError(
-      502,
-      "Ответ слишком длинный. Попробуйте переформулировать сообщение.",
-    );
-  return { text, ...(image ? { image } : {}), mode: "live" };
+  return { text: parsed.text.trim() || "Ладно, без фото.", mode: "live" };
 }
 
 function sameOrigin(request: Request): void {

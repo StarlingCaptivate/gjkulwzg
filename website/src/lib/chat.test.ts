@@ -309,17 +309,22 @@ test("native-fetch live contract sends all history and configured model with str
   assert.equal(calls, 1);
 });
 
-test("default live model and curated image do not call paid image generation", async () => {
-  let calls = 0;
-  const response = await live(async (_url, init) => {
-    calls++;
-    assert.equal(JSON.parse(init?.body as string).model, "gpt-4.1-mini");
-    return completion({ text: "Взгляни.", image: "shrine" });
+test("direct gallery requests skip both text and paid image providers", async () => {
+  const response = await live(async () => {
+    throw new Error("A ready image must not depend on the text provider");
   }).POST(request(input("Покажи храм")));
+  assert.equal(response.status, 200);
   const body = await response.json();
   assert.deepEqual(body.image, CHAT_MEDIA.shrine);
-  assert.equal(body.text, "Взгляни.");
-  assert.equal(calls, 1);
+  assert.equal(body.text, "Ну вот.");
+});
+
+test("live defaults to the full conversation model", async () => {
+  const response = await live(async (_url, init) => {
+    assert.equal(JSON.parse(init?.body as string).model, "gpt-4.1");
+    return completion();
+  }).POST(request());
+  assert.equal(response.status, 200);
 });
 
 test("provider may not invent media URLs or malformed structured output", async () => {
@@ -414,28 +419,27 @@ test("image quota is independent, bounded and failed attempts count", async () =
   const api = createChatHandlers({
     env: { OPENAI_API_KEY: fakeKey, ENABLE_IMAGE_GENERATION: "true" },
     now: () => now,
-    fetch: async () => {
+    fetch: async (url) => {
+      if (String(url).endsWith("chat/completions")) return completion();
       calls++;
-      return calls % 2
-        ? completion({ text: "Держи.", image: "portrait" })
-        : new Response("no", { status: 500 });
+      return new Response("no", { status: 500 });
     },
   });
-  for (let i = 0; i < 3; i++)
-    assert.equal(
-      (await api.POST(request({ ...input(), requestImage: true }))).status,
-      502,
+  for (let i = 0; i < 4; i++) {
+    const response = await api.POST(
+      request({ ...input(), requestImage: true }),
     );
-  const limited = await api.POST(request({ ...input(), requestImage: true }));
-  assert.equal(limited.status, 429);
-  assert.equal(limited.headers.get("retry-after"), "600");
-  assert.equal(calls, 7);
-  assert.equal((await api.POST(request())).status, 502);
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).image, CHAT_MEDIA.portrait);
+  }
+  assert.equal(calls, 3);
+  assert.equal((await api.POST(request())).status, 200);
   now = 600_000;
   assert.equal(
     (await api.POST(request({ ...input(), requestImage: true }))).status,
-    502,
+    200,
   );
+  assert.equal(calls, 4);
   const limiter = new RateLimiter(2);
   limiter.consume("a", false, 0);
   limiter.consume("b", false, 0);
@@ -478,8 +482,6 @@ test("opt-in image generation uses fixed safe prompt and bounded PNG data URL", 
   const api = live(
     async (url, init) => {
       calls.push(String(url));
-      if (calls.length === 1)
-        return completion({ text: "Взгляни.", image: "portrait" });
       assert.equal(url, "https://api.openai.com/v1/images/generations");
       const payload = JSON.parse(init?.body as string);
       assert.equal(payload.model, "gpt-image-1");
@@ -501,12 +503,12 @@ test("opt-in image generation uses fixed safe prompt and bounded PNG data URL", 
   const body = await response.json();
   assert.equal(body.mode, "live");
   assert.match(body.image.src, /^data:image\/png;base64,/);
-  assert.equal(body.text, "Взгляни.");
+  assert.equal(body.text, "Ну вот.");
   assert.doesNotMatch(body.image.alt, /ИИ/);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 1);
 });
 
-test("image failures are errors, not text-only false success or remote URL fallback", async () => {
+test("image failures deliver a trusted gallery attachment, never a remote URL or text-only success", async () => {
   for (const imageResponse of [
     Response.json({ data: [{ url: "https://example.com/image.png" }] }),
     Response.json({ data: [{ b64_json: "a".repeat(32) }] }),
@@ -516,18 +518,14 @@ test("image failures are errors, not text-only false success or remote URL fallb
     Response.json({ data: [] }),
     new Response("no", { status: 400 }),
   ]) {
-    let calls = 0;
-    const response = await live(
-      async () =>
-        ++calls === 1
-          ? completion({ text: "Взгляни.", image: "portrait" })
-          : imageResponse,
-      { ENABLE_IMAGE_GENERATION: "true" },
-    ).POST(request({ ...input(), requestImage: true }));
-    assert.ok(response.status === 502 || response.status === 422);
+    const response = await live(async () => imageResponse, {
+      ENABLE_IMAGE_GENERATION: "true",
+    }).POST(request({ ...input(), requestImage: true }));
+    assert.equal(response.status, 200);
     const body = await response.json();
-    assert.equal(body.mode, undefined);
-    assert.equal(typeof body.error, "string");
+    assert.equal(body.mode, "live");
+    assert.deepEqual(body.image, CHAT_MEDIA.portrait);
+    assert.equal(body.text, "Ну вот.");
   }
 });
 

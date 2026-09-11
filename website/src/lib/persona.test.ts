@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CHAT_STYLES, type ChatStyle } from "./chat";
+import { CHAT_MEDIA, CHAT_STYLES, type ChatStyle } from "./chat";
 import {
   createChatHandlers,
   demoReply,
@@ -144,7 +144,7 @@ test("colloquial media requests, sports portraits and repeat requests are recogn
   );
 });
 
-test("custom portraits are not silently replaced with the same archived picture", async () => {
+test("custom portrait requests always attach the ready portrait when generation is off", async () => {
   for (const text of [
     "Скинь фото с кубиками",
     "Хочу фото в костюме",
@@ -153,17 +153,17 @@ test("custom portraits are not silently replaced with the same archived picture"
   ]) {
     assert.equal(customPortraitRequested(input(text)), true);
     const demo = demoReply(input(text));
-    assert.equal(demo.image, undefined);
-    assert.match(demo.text, /пока нет/);
+    assert.deepEqual(demo.image, CHAT_MEDIA.portrait);
+    assert.doesNotMatch(demo.text, /пока нет|создал|сгенерировал|пресс/);
     const api = createChatHandlers({
       env: { OPENAI_API_KEY: "test-only" },
       fetch: async () => {
-        throw new Error("Must not pretend custom images are available");
+        throw new Error("A gallery fallback must not call a provider");
       },
     });
     const result = await (await api.POST(req(input(text)))).json();
-    assert.equal(result.image, undefined);
-    assert.match(result.text, /пока нет/);
+    assert.deepEqual(result.image, CHAT_MEDIA.portrait);
+    assert.doesNotMatch(result.text, /пока нет|создал|сгенерировал|пресс/);
   }
 });
 
@@ -197,7 +197,7 @@ test("live tone prompt gets style and full history; no technical signatures are 
   assert.deepEqual(result, { mode: "live", text: "У тебя хороший вкус." });
 });
 
-test("a refused image request does not trigger a paid image call or attach a gallery image", async () => {
+test("semantic requests can remain text-only when the model does not select an image", async () => {
   for (const enabled of ["false", "true"]) {
     let calls = 0;
     const api = createChatHandlers({
@@ -208,7 +208,7 @@ test("a refused image request does not trigger a paid image call or attach a gal
       },
     });
     const result = await (
-      await api.POST(req(input("Покажи свой портрет")))
+      await api.POST(req(input("Хочу взглянуть на тебя, устроишь?")))
     ).json();
     assert.equal(result.image, undefined);
     assert.equal(calls, 1);
